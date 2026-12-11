@@ -1,3 +1,326 @@
+module secpolicy-validate
+
+go 1.22
+
+require (
+	github.com/santhosh-tekuri/jsonschema/v6 v6.0.1
+	gopkg.in/yaml.v3 v3.0.1
+)
+1.2
+github.com/santhosh-tekuri/jsonschema/v6
+6.0.
+gopkg.in/yaml.v3
+3.0.
+package main
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"os"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strconv"
+	"strings"
+
+	"github.com/santhosh-tekuri/jsonschema/v6"
+	"gopkg.in/yaml.v3"
+)
+
+const (
+	ExitOK               = 0
+	ExitValidationFailed = 1
+	ExitUsageOrIOError   = 2
+)
+
+var (
+	durationRE = regexp.MustCompile(`^([1-9][0-9]*)([hmd])$`)
+	validVLANs = map[int]bool{10: true, 20: true, 30: true, 40: true, 50: true}
+)
+
+type ValidationReport struct {
+	Valid           bool     `json:"valid"`
+	PolicyPath      string   `json:"policy_path"`
+	SchemaErrors    []string `json:"schema_errors"`
+	InvariantErrors []string `json:"invariant_errors"`
+	Error           string   `json:"error,omitempty"`
+}
+
+func parseDurationHours(val string) (float64, error) {
+	m := durationRE.FindStringSubmatch(strings.TrimSpace(val))
+	if m == nil {
+		return 0, fmt.Errorf("invalid duration format %q", val)
+	}
+	amount, err := strconv.Atoi(m[1])
+	if err != nil {
+		return 0, fmt.Errorf("invalid duration magnitude in %q: %w", val, err)
+	}
+	switch m[2] {
+	case "h":
+		return float64(amount), nil
+	case "d":
+		return float64(amount * 24), nil
+	case "m":
+		return float64(amount * 24 * 30), nil
+	default:
+		return 0, fmt.Errorf("unsupported duration unit %q", m[2])
+	}
+}
+
+func loadInstance(path string) (any, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	ext := strings.ToLower(filepath.Ext(path))
+	if ext == ".yaml" || ext == ".yml" {
+		var yamlObj any
+		if err := yaml.Unmarshal(raw, &yamlObj); err != nil {
+			return nil, fmt.Errorf("failed to parse YAML: %w", err)
+		}
+		// Normalize to JSON-compatible primitive/map/slice types for jsonschema.Validate
+		b, err := json.Marshal(yamlObj)
+		if err != nil {
+			return nil, fmt.Errorf("failed to normalize YAML to JSON: %w", err)
+		}
+		return jsonschema.UnmarshalJSON(bytes.NewReader(b))
+	}
+	return jsonschema.UnmarshalJSON(bytes.NewReader(raw))
+}
+
+func checkVLANValue(val any, loc string, errs *[]string) {
+	num, ok := val.(float64)
+	if !ok || num != float64(int(num)) {
+		*errs = append(*errs, fmt.Sprintf("%s: VLAN must be an integer, got %v", loc, val))
+		return
+	}
+	iv := int(num)
+	if iv < 1 || iv > 4094 {
+		*errs = append(*errs, fmt.Sprintf("%s: VLAN %d outside 802.1Q valid range 1..4094", loc, iv))
+		return
+	}
+	if !validVLANs[iv] {
+		*errs = append(*errs, fmt.Sprintf("%s: VLAN %d not in allowed VLAN set [10 20 30 40 50]", loc, iv))
+	}
+}
+
+func validateInvariants(doc any) []string {
+	var errs []string
+	root, ok := doc.(map[string]any)
+	if !ok {
+		return []string{"<root>: document must be a JSON object"}
+	}
+
+	// 1. Unique rule IDs & 3. VLAN / VLAN 30 invariants
+	seenIDs := make(map[string]bool)
+	if rules, ok := root["rules"].([]any); ok {
+		for i, item := range rules {
+			rule, ok := item.(map[string]any)
+			if !ok {
+				continue
+			}
+			ruleID, _ := rule["id"].(string)
+			if ruleID != "" {
+				if seenIDs[ruleID] {
+					errs = append(errs, fmt.Sprintf("rules[%d].id: duplicate rule id %q", i, ruleID))
+				}
+				seenIDs[ruleID] = true
+			}
+
+			action, _ := rule["action"].(string)
+			if when, ok := rule["when"].(map[string]any); ok {
+				for k, v := range when {
+					if strings.Contains(strings.ToLower(k), "vlan") {
+						loc := fmt.Sprintf("rules[%d].when.%s", i, k)
+						if arr, isSlice := v.([]any); isSlice {
+							for _, elem := range arr {
+								checkVLANValue(elem, loc, &errs)
+							}
+						} else {
+							checkVLANValue(v, loc, &errs)
+						}
+					}
+				}
+				if srcVLAN, ok := when["source_vlan"].(float64); ok && int(srcVLAN) == 30 && action == "allow" {
+					errs = append(errs, fmt.Sprintf("rules[%d] (%s): source_vlan 30 cannot have action 'allow'", i, ruleID))
+				}
+			}
+		}
+	}
+
+	// 2. Duration bounds across roles and key max_age
+	if roles, ok := root["roles"].(map[string]any); ok {
+		roleNames := make([]string, 0, len(roles))
+		for r := range roles {
+			roleNames = append(roleNames, r)
+		}
+		sort.Strings(roleNames)
+
+		for _, rName := range roleNames {
+			spec, ok := roles[rName].(map[string]any)
+			if !ok {
+				continue
+			}
+			if ttlStr, ok := spec["max_session_ttl"].(string); ok {
+				hrs, err := parseDurationHours(ttlStr)
+				if err != nil {
+					errs = append(errs, fmt.Sprintf("roles.%s.max_session_ttl: %v", rName, err))
+				} else if hrs < 1.0 || hrs > 168.0 {
+					errs = append(errs, fmt.Sprintf("roles.%s.max_session_ttl (%s): must be between 1h and 168h", rName, ttlStr))
+				}
+			}
+			if rName == "guest" {
+				if days, ok := spec["max_grant_days"].(float64); ok && int(days) > 30 {
+					errs = append(errs, fmt.Sprintf("roles.guest.max_grant_days (%d): exceeds 30-day guest limit", int(days)))
+				}
+			}
+		}
+	}
+
+	if keysObj, ok := root["keys"].(map[string]any); ok {
+		if maxAge, ok := keysObj["max_age"].(map[string]any); ok {
+			bounds := map[string][2]float64{
+				"master":      {24.0, 8760.0}, // 1d .. 365d
+				"vault":       {24.0, 8760.0}, // 1d .. 365d
+				"per_service": {1.0, 4320.0},  // 1h .. 180d
+				"token":       {1.0, 2160.0},  // 1h .. 90d
+			}
+			keyNames := make([]string, 0, len(bounds))
+			for k := range bounds {
+				keyNames = append(keyNames, k)
+			}
+			sort.Strings(keyNames)
+
+			for _, kName := range keyNames {
+				rawVal, ok := maxAge[kName].(string)
+				if !ok {
+					continue
+				}
+				hrs, err := parseDurationHours(rawVal)
+				if err != nil {
+					errs = append(errs, fmt.Sprintf("keys.max_age.%s: %v", kName, err))
+					continue
+				}
+				minH, maxH := bounds[kName][0], bounds[kName][1]
+				if hrs < minH || hrs > maxH {
+					errs = append(errs, fmt.Sprintf("keys.max_age.%s (%s): %.0fh outside allowed [%.0fh, %.0fh]", kName, rawVal, hrs, minH, maxH))
+				}
+			}
+		}
+	}
+
+	return errs
+}
+
+func emitReport(rep ValidationReport, asJSON bool) {
+	if asJSON {
+		enc, _ := json.MarshalIndent(rep, "", "  ")
+		fmt.Println(string(enc))
+		return
+	}
+	if rep.Error != "" {
+		fmt.Fprintf(os.Stderr, "Error: %s\n", rep.Error)
+		return
+	}
+	total := len(rep.SchemaErrors) + len(rep.InvariantErrors)
+	if total == 0 {
+		fmt.Printf("VALID: %s\n", rep.PolicyPath)
+		return
+	}
+	fmt.Printf("INVALID (%d issue(s)): %s\n", total, rep.PolicyPath)
+	for _, e := range rep.SchemaErrors {
+		fmt.Printf("  - [schema] %s\n", e)
+	}
+	for _, e := range rep.InvariantErrors {
+		fmt.Printf("  - [invariant] %s\n", e)
+	}
+}
+
+func run(args []string) int {
+	fs := flag.NewFlagSet("secpolicy-validate", flag.ContinueOnError)
+	schemaPath := fs.String("schema", "security-policy.schema.json", "Path to Draft 2020-12 JSON Schema file")
+	jsonOut := fs.Bool("json", false, "Emit structured JSON report")
+
+	if err := fs.Parse(args); err != nil {
+		return ExitUsageOrIOError
+	}
+	if fs.NArg() != 1 {
+		rep := ValidationReport{
+			Valid:      false,
+			Error:      "usage: secpolicy-validate [--schema path] [--json] <policy.yaml|policy.json>",
+			SchemaErrors:    []string{},
+			InvariantErrors: []string{},
+		}
+		emitReport(rep, *jsonOut)
+		return ExitUsageOrIOError
+	}
+
+	policyPath := fs.Arg(0)
+	rep := ValidationReport{
+		Valid:           false,
+		PolicyPath:      policyPath,
+		SchemaErrors:    []string{},
+		InvariantErrors: []string{},
+	}
+
+	compiler := jsonschema.NewCompiler()
+	sch, err := compiler.Compile(*schemaPath)
+	if err != nil {
+		rep.Error = fmt.Sprintf("failed to compile schema %q: %v", *schemaPath, err)
+		emitReport(rep, *jsonOut)
+		return ExitUsageOrIOError
+	}
+
+	doc, err := loadInstance(policyPath)
+	if err != nil {
+		rep.Error = fmt.Sprintf("failed to load policy %q: %v", policyPath, err)
+		emitReport(rep, *jsonOut)
+		return ExitUsageOrIOError
+	}
+
+	if err := sch.Validate(doc); err != nil {
+		var valErr *jsonschema.ValidationError
+		if errors.As(err, &valErr) {
+			detailed := valErr.DetailedOutput()
+			if len(detailed.Errors) > 0 {
+				for _, child := range detailed.Errors {
+					loc := child.InstanceLocation
+					if loc == "" {
+						loc = "<root>"
+					}
+					msg := child.Error.String()
+					rep.SchemaErrors = append(rep.SchemaErrors, fmt.Sprintf("%s: %s", loc, msg))
+				}
+			}
+			if len(rep.SchemaErrors) == 0 {
+				rep.SchemaErrors = append(rep.SchemaErrors, valErr.Error())
+			}
+		} else {
+			rep.SchemaErrors = append(rep.SchemaErrors, err.Error())
+		}
+	}
+
+	if len(rep.SchemaErrors) == 0 {
+		rep.InvariantErrors = validateInvariants(doc)
+	}
+
+	rep.Valid = len(rep.SchemaErrors) == 0 && len(rep.InvariantErrors) == 0
+	emitReport(rep, *jsonOut)
+
+	if rep.Valid {
+		return ExitOK
+	}
+	return ExitValidationFailed
+}
+
+func main() {
+	os.Exit(run(os.Args[1:]))
+}
+github.com/santhosh-tekuri/jsonschema/v6
+
 pip install jsonschema pyyaml
 python3 validate_security_policy.py policy.yaml --schema security-policy.schema.json
 #!/usr/bin/env python3
